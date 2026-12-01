@@ -39,6 +39,10 @@ trivial and are not. Read it before touching code.
 
 ## Progress log
 
+_Each row is accurate as of its own date only. It has not been re-verified against upstream
+changes since 2026-08-31 (including line references and the item 13 status), and the PR/submodule
+statuses may have moved. Re-check before relying on them._
+
 | Date | Item | Status |
 |---|---|---|
 | 2026-08-30 | all | Adversarially audited; defects in all 11 items + 5 support files corrected |
