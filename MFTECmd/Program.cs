@@ -353,9 +353,9 @@ public class Program
 
             if (csv.IsNullOrEmpty() == false || json.IsNullOrEmpty() == false || body.IsNullOrEmpty() == false ||
                 dd.IsNullOrEmpty() == false || de.IsNullOrEmpty() == false || m.IsNullOrEmpty() == false ||
-                fl || flo || dr || rs || vss)
+                fl || flo || dr || rs || vss || sn || at)
             {
-                Log.Error("--inv writes only the inventory. Remove --csv, --json, --body, --dd, --de, -m, --fl, --flo, --dr, --rs and --vss. Exiting");
+                Log.Error("--inv writes only the inventory. Remove --csv, --json, --body, --dd, --de, -m, --fl, --flo, --dr, --rs, --vss, --sn and --at. Exiting");
                 Console.WriteLine();
                 Environment.ExitCode = 1;
                 return;

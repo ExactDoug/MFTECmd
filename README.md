@@ -166,7 +166,8 @@ library's `MftScanner` instead:
 A prototype of this design peaked at 331-383 MB on that volume.
 
 `--inv` writes only the inventory. It cannot be combined with `--csv`, `--json`, `--body`, `--fl`, `--flo`,
-`--dd`, `--de`, `--dr`, `--rs`, `--vss` or `-m`. `--arrowc` still applies.
+`--dd`, `--de`, `--dr`, `--rs`, `--vss`, `--sn`, `--at` or `-m`. DOS 8.3 names are always left out. `--arrowc`
+still applies.
 
 #### Output
 
@@ -188,6 +189,10 @@ The Arrow schema metadata carries `mftecmd.profile` (`inventory`), `mftecmd.prof
 manifest.
 
 The exit code is 1 if the inventory fails.
+
+`completed: true` means the Arrow file is whole: every in-use record was read or counted. It does not mean every
+record was readable. Check `badRecords`, `unreadableRecords`, `incompleteRecords`, `unresolvedFolders` and the
+`unknown...` row counts before relying on a total. A record that could not be read has no rows.
 
 #### Rows and columns (profile version 1)
 

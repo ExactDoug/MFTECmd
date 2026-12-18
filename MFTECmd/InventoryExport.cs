@@ -62,7 +62,17 @@ internal static class InventoryExport
         manifest.Add("compression", compression.ToString());
         manifest.Add("scanStartedUtc", started.ToString("o", CultureInfo.InvariantCulture));
 
-        EnsureDirectory(outputDirectory);
+        try
+        {
+            EnsureDirectory(outputDirectory);
+        }
+        catch (Exception e)
+        {
+            // Without the directory there is nowhere to put a manifest either.
+            Log.Error(e, "Cannot use the output directory {Directory}. Error: {Message}", outputDirectory, e.Message);
+            return false;
+        }
+
         var mft = new Json();
         var rows = new Json();
         MftScanner scanner = null;
@@ -146,14 +156,24 @@ internal static class InventoryExport
         manifest.Add("peakPrivateBytes", self.PeakPagedMemorySize64);
         manifest.Add("scanFinishedUtc", DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture));
 
-        File.WriteAllText(manifestPath, manifest.ToString(), new UTF8Encoding(false));
+        var completed = manifest.Get("completed") is true;
+        try
+        {
+            File.WriteAllText(manifestPath, manifest.ToString(), new UTF8Encoding(false));
+        }
+        catch (Exception e)
+        {
+            // The manifest is what says the Arrow file can be trusted, so a run without one has failed.
+            Log.Error(e, "Could not write the manifest {ManifestPath}. Error: {Message}", manifestPath, e.Message);
+            completed = false;
+        }
 
         Log.Information("");
         Log.Information("Inventory {Result}: {Rows:N0} rows in {Seconds:N1} seconds, peak working set {Peak:N0} MB",
-            manifest.Get("completed") is true ? "complete" : "FAILED", written, clock.Elapsed.TotalSeconds,
+            completed ? "complete" : "FAILED", written, clock.Elapsed.TotalSeconds,
             self.PeakWorkingSet64 / 1048576);
         Log.Information("\tManifest: {ManifestPath}", manifestPath);
-        return manifest.Get("completed") is true;
+        return completed;
     }
 
     private static void WriteRecord(InventoryArrowWriter writer, MftScanner scanner, FileRecord record,
