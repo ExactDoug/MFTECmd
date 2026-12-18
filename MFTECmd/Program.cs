@@ -57,6 +57,7 @@ public class Program
                                             @"   MFTECmd.exe -f ""C:\Temp\SomeMFT"" --de 5-5" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""C:\Temp\SomeMFT"" --csv ""c:\temp\out"" --dr --fl" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""C:\Temp\SomeMFT"" --csv ""c:\temp\out"" --flo" + "\r\n\t " +
+                                            @"   MFTECmd.exe -f ""C:\$MFT"" --arrow ""c:\temp\out"" --inv" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""c:\temp\SomeJ"" --csv ""c:\temp\out""" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""c:\temp\SomeJ"" -m ""C:\Temp\SomeMFT"" --csv ""c:\temp\out""" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""c:\temp\SomeBoot""" + "\r\n\t " +
@@ -204,7 +205,13 @@ public class Program
             new Option<string>(
                 "--arrowc",
                 () => "zstd",
-                "Compression for --arrow output: zstd, lz4, or none. Default is zstd")
+                "Compression for --arrow output: zstd, lz4, or none. Default is zstd"),
+
+            new Option<bool>(
+                "--inv",
+                () => false,
+                "Write the compact inventory of in-use files to --arrow, with a JSON manifest beside it: one row per name and stream, " +
+                "with allocated sizes, attributes and reparse tags. Reads the $MFT twice so memory stays low. Cannot be combined with other outputs")
         };
 
         _rootCommand.Description = Header + "\r\n\r\n" + Footer;
@@ -248,7 +255,7 @@ public class Program
         }
     }
     
-    private static void DoWork(string f, string m, string json, string jsonf, string csv, string csvf, string body, string bodyf, string bdl, bool blf, string dd, string @do, string de, bool dr, bool fls, string ds, string dt, bool sn, bool fl, bool flo, bool at, bool rs, bool vss, bool dedupe, bool debug, bool trace, string arrow, string arrowc)
+    private static void DoWork(string f, string m, string json, string jsonf, string csv, string csvf, string body, string bodyf, string bdl, bool blf, string dd, string @do, string de, bool dr, bool fls, string ds, string dt, bool sn, bool fl, bool flo, bool at, bool rs, bool vss, bool dedupe, bool debug, bool trace, string arrow, string arrowc, bool inv)
     {
         var levelSwitch = new LoggingLevelSwitch();
 
@@ -334,6 +341,27 @@ public class Program
             return;
         }
 
+        if (inv)
+        {
+            if (arrow.IsNullOrEmpty())
+            {
+                Log.Error("--inv requires --arrow to specify an output directory. Exiting");
+                Console.WriteLine();
+                Environment.ExitCode = 1;
+                return;
+            }
+
+            if (csv.IsNullOrEmpty() == false || json.IsNullOrEmpty() == false || body.IsNullOrEmpty() == false ||
+                dd.IsNullOrEmpty() == false || de.IsNullOrEmpty() == false || m.IsNullOrEmpty() == false ||
+                fl || flo || dr || rs || vss)
+            {
+                Log.Error("--inv writes only the inventory. Remove --csv, --json, --body, --dd, --de, -m, --fl, --flo, --dr, --rs and --vss. Exiting");
+                Console.WriteLine();
+                Environment.ExitCode = 1;
+                return;
+            }
+        }
+
         // Validate --flo options
         if (flo && fl)
         {
@@ -365,6 +393,14 @@ public class Program
         var ft = GetFileType(f);
         Log.Information("File type: {Ft}",ft);
         Console.WriteLine();
+
+        if (inv && ft != FileType.Mft)
+        {
+            Log.Error("--inv needs an $MFT, but {F} is {Ft}. Exiting", f, ft);
+            Console.WriteLine();
+            Environment.ExitCode = 1;
+            return;
+        }
 
         if (csv.IsNullOrEmpty() == false)
         {
@@ -415,6 +451,16 @@ public class Program
                 break;
                 
             case FileType.Mft:
+                if (inv)
+                {
+                    if (InventoryExport.Run(f, arrow, ParseArrowCompression(arrowc).Value) == false)
+                    {
+                        Environment.ExitCode = 1;
+                    }
+
+                    break;
+                }
+
                 if (csv.IsNullOrEmpty() &&
                     json.IsNullOrEmpty() &&
                     de.IsNullOrEmpty() &&

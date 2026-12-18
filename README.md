@@ -32,6 +32,7 @@
             flo             Generate file listing ONLY (no full CSV). Optimized for ~38% faster processing. Requires --csv and/or --arrow
             arrow           Directory to save Apache Arrow IPC output file to. Can be combined with --flo
             arrowc          Compression for --arrow output: zstd, lz4, or none. Default is zstd
+            inv             Write the compact inventory of in-use files to --arrow, with a JSON manifest. Low memory. See below
             at              When true, include all timestamps from 0x30 attribute vs only when they differ from 0x10. Default is FALSE
     
             vss             Process all Volume Shadow Copies that exist on drive specified by -f . Default is FALSE
@@ -48,6 +49,7 @@
               MFTECmd.exe -f "C:\Temp\SomeMFT" --de 5-5
               MFTECmd.exe -f "C:\Temp\SomeMFT" --csv "c:\temp\out" --flo
               MFTECmd.exe -f "C:\Temp\SomeMFT" --arrow "c:\temp\out" --flo
+              MFTECmd.exe -f "C:\$MFT" --arrow "c:\temp\out" --inv
 
               Short options (single letter) are prefixed with a single dash. Long commands are prefixed with two dashes
 
@@ -143,6 +145,93 @@ duckdb.sql("SELECT Extension, count(*), sum(FileSize) FROM mft GROUP BY 1 ORDER 
 ```
 
 `--arrow` is ignored by `--json` and `--body`, which require the full CSV processing path.
+
+### Compact Inventory (--inv)
+
+`--inv` writes an inventory of the files and folders in use on a volume: what a backup needs to see, without
+the forensic detail.
+
+```
+MFTECmd.exe -f "C:\$MFT" --arrow "c:\temp\out" --inv
+```
+
+It does not load the `$MFT` the way every other mode does. That keeps every record in memory, which for a
+volume of 2.89 million records is projected at about 5 GB. `--inv` reads the `$MFT` twice with the MFT
+library's `MftScanner` instead:
+
+1. **First pass.** Keeps each folder's name and parent, and the extension records that hold part of another
+   record.
+2. **Second pass.** Writes each in-use record as it is read.
+
+A prototype of this design peaked at 331-383 MB on that volume.
+
+`--inv` writes only the inventory. It cannot be combined with `--csv`, `--json`, `--body`, `--fl`, `--flo`,
+`--dd`, `--de`, `--dr`, `--rs`, `--vss` or `-m`. `--arrowc` still applies.
+
+#### Output
+
+- **`{timestamp}_MFTECmd_$MFT_Inventory.arrow`.** It exists only once complete. While it is being written it
+  has a `.partial` suffix, and a failed run deletes it.
+- **`{timestamp}_MFTECmd_$MFT_Inventory.json`.** The manifest. It is written whether or not the run succeeds,
+  and holds:
+  - `completed` and `error`;
+  - the profile and its version, the exporter, the source, the computer, and start and finish times;
+  - for a live volume, its root, volume GUID path, serial number, file system, cluster size, capacity and free
+    space;
+  - counts of records, folders, extension records, BAAD, unreadable and incomplete records, records without a
+    name, and folders that could not be found;
+  - row counts, including rows whose path, size or allocation is unknown;
+  - time and peak memory.
+
+The Arrow schema metadata carries `mftecmd.profile` (`inventory`), `mftecmd.profile_version` (`1`),
+`mftecmd.exporter`, `mftecmd.source` and `mftecmd.scan_started_utc`, so the file can be identified without its
+manifest.
+
+The exit code is 1 if the inventory fails.
+
+#### Rows and columns (profile version 1)
+
+Each row is one name of one in-use file or folder, or one named stream under that name. DOS 8.3 names are left
+out. Deleted records are left out, so `InUse` is always true.
+
+The first 11 columns are the same as the `--flo` Arrow listing, in the same order, with one change.
+`FileSize` is nullable: it is null when the record does not establish a size, rather than the possibly stale
+size from `$FILE_NAME`. Seven columns follow:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `SequenceNumber` | uint16 | With `EntryNumber`, identifies the file |
+| `ParentSequenceNumber` | uint16 | With `ParentEntryNumber`, identifies the parent folder |
+| `IsAds` | bool | True on a row for a named stream; `FileName` is then `name:stream` |
+| `AllocatedSize` | uint64, nullable | Clusters allocated to this row's stream only |
+| `FileAllocatedSize` | uint64, nullable | Every stream of the file together. On the unnamed-stream row only; null on stream rows |
+| `FileAttributes` | uint32, nullable | Raw `$STANDARD_INFORMATION` flags |
+| `ReparseTag` | uint32, nullable | Raw reparse tag. Null with the reparse flag (`0x400`) set means it could not be read |
+
+- **Allocation.** Summing `AllocatedSize` over all rows and summing `FileAllocatedSize` over unnamed-stream
+  rows give the same total. Content that the Windows Overlay Filter compresses is in the `WofCompressedData`
+  stream row.
+- **Hard links.** A hard-linked file has one row per name, each with the full sizes, as a path-based listing
+  shows it. To count its disk use once, group by `EntryNumber` and `SequenceNumber`.
+- **Unknown values are null, never zero.**
+
+#### Checked against --flo
+
+On the three `$MFT` fixtures in the MFT library's tests, `--inv` produces exactly the in-use rows of `--flo
+--arrow`, with identical values in all 11 shared columns. The only exception is `FileSize` on metadata files
+that have no unnamed stream, such as `$Secure`: `--flo` writes 0, `--inv` writes null.
+
+- `tdungan`: 42,775 rows.
+- `xw`: 483 rows, including a junction and 3 hard-linked files.
+- `NIST/DFR-16`: 117 rows.
+
+On every name, `FileAllocatedSize` equals the sum of its rows' `AllocatedSize`.
+
+#### Limits
+
+- **A live volume changes between the two passes.** A folder created after the first pass appears in its
+  children's paths as `.\PathUnknown\...`, and is counted in the manifest.
+- **Volume Shadow Copies are not read.**
 
 ## Performance Optimizations
 
