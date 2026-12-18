@@ -173,8 +173,9 @@ still applies.
 
 - **`{timestamp}_MFTECmd_$MFT_Inventory.arrow`.** It exists only once complete. While it is being written it
   has a `.partial` suffix, and a failed run deletes it.
-- **`{timestamp}_MFTECmd_$MFT_Inventory.json`.** The manifest. It is written whether or not the run succeeds,
-  and holds:
+- **`{timestamp}_MFTECmd_$MFT_Inventory.json`.** The manifest. It is created first, which claims the file
+  names: a second run started in the same second stops without touching them. It says the run did not finish
+  until the end, when it is rewritten whether or not the run succeeded. It holds:
   - `completed` and `error`;
   - the profile and its version, the exporter, the source, the computer, and start and finish times;
   - for a live volume, its root, volume GUID path, serial number, file system, cluster size, capacity and free

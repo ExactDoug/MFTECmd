@@ -35,6 +35,9 @@ internal static class InventoryExport
     public const string Profile = "inventory";
     public const int ProfileVersion = 1;
 
+    /// <summary>What the manifest says until the run ends, so a run that was killed is not taken as complete.</summary>
+    private const string Unfinished = "The run did not finish.";
+
     private static readonly HashSet<AttributeType> Needed = new()
     {
         AttributeType.StandardInformation, AttributeType.FileName, AttributeType.Data, AttributeType.ReparsePoint
@@ -55,7 +58,7 @@ internal static class InventoryExport
         manifest.Add("profileVersion", ProfileVersion);
         manifest.Add("exporter", exporter);
         manifest.Add("completed", false);
-        manifest.Add("error", null);
+        manifest.Add("error", Unfinished);
         manifest.Add("source", source);
         manifest.Add("computer", Environment.MachineName);
         manifest.Add("arrowFile", Path.GetFileName(arrowPath));
@@ -70,6 +73,21 @@ internal static class InventoryExport
         {
             // Without the directory there is nowhere to put a manifest either.
             Log.Error(e, "Cannot use the output directory {Directory}. Error: {Message}", outputDirectory, e.Message);
+            return false;
+        }
+
+        // Creating the manifest first claims the file names. A second run started in the same second stops here,
+        // before it can touch the first run's files.
+        try
+        {
+            using var claim = new FileStream(manifestPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var bytes = new UTF8Encoding(false).GetBytes(manifest.ToString());
+            claim.Write(bytes, 0, bytes.Length);
+        }
+        catch (Exception e)
+        {
+            Log.Error(e, "Cannot create the manifest {ManifestPath}; another run may have started in the same second. Error: {Message}",
+                manifestPath, e.Message);
             return false;
         }
 
@@ -120,6 +138,7 @@ internal static class InventoryExport
 
             File.Move(partialPath, arrowPath);
             manifest.Set("completed", true);
+            manifest.Set("error", null);
         }
         catch (Exception e)
         {
