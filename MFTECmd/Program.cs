@@ -15,7 +15,6 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Boot;
 using CsvHelper.Configuration;
-using Exceptionless;
 using I30;
 using MFT;
 using MFT.Attributes;
@@ -76,9 +75,6 @@ public class Program
 
     private static async Task Main(string[] args)
     {
-        ExceptionlessClient.Default.Startup("88KHFwswzxfnYGejAlsVDao47ySGliI6vFbQPt9C");
-
-
         _rootCommand = new RootCommand
         {
             new Option<string>(
