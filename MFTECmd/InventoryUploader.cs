@@ -172,7 +172,7 @@ internal sealed class InventoryUploader : IDisposable
                         $"{name} was refused ({status}): the server redirects to another address. Give --upload the final address");
                 }
 
-                var detail = Detail(response);
+                var detail = Detail(response, _token);
                 if (!Retryable(status))
                 {
                     throw new UploadException($"{name} was refused ({status}): {detail}");
@@ -254,8 +254,9 @@ internal sealed class InventoryUploader : IDisposable
     }
 
     /// <summary>The start of the server's answer, enough to say why, on one line. At most 4 KB is read, so a
-    /// broken server cannot make MFTECmd hold a large answer.</summary>
-    private static string Detail(HttpResponseMessage response)
+    /// broken server cannot make MFTECmd hold a large answer. The token is taken out, in case the server echoes
+    /// the request back, since this text goes into job logs.</summary>
+    private static string Detail(HttpResponseMessage response, string token)
     {
         try
         {
@@ -277,7 +278,7 @@ internal sealed class InventoryUploader : IDisposable
                 }
             }
 
-            var text = new string(chars).Trim();
+            var text = new string(chars).Replace(token, "[token]").Trim();
             return text.Length > 300 ? text.Substring(0, 300) + "..." : text;
         }
         catch (Exception)
