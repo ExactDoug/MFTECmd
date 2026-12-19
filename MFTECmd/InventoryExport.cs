@@ -16,6 +16,7 @@ using FileAccess = System.IO.FileAccess;
 using FileMode = System.IO.FileMode;
 using FileShare = System.IO.FileShare;
 using FileStream = System.IO.FileStream;
+using MemoryStream = System.IO.MemoryStream;
 using Path = System.IO.Path;
 using Stream = System.IO.Stream;
 
@@ -28,7 +29,8 @@ namespace MFTECmd;
 /// <remarks>
 /// Writes two files. The Arrow file appears only once it is complete; until then it has a .partial suffix, and a
 /// failed run deletes it. The JSON manifest beside it is written either way and says whether the run completed,
-/// with the counts a reader needs to judge the result.
+/// with the counts a reader needs to judge the result. With --upload the same two are made in memory and sent
+/// instead (<see cref="Upload" />).
 /// </remarks>
 internal static class InventoryExport
 {
@@ -47,23 +49,11 @@ internal static class InventoryExport
     {
         var started = DateTimeOffset.UtcNow;
         var clock = Stopwatch.StartNew();
-        var name = $"{started:yyyyMMddHHmmss}_MFTECmd_$MFT_Inventory";
+        var name = Name(started);
         var arrowPath = Path.Combine(outputDirectory, name + ".arrow");
         var partialPath = arrowPath + ".partial";
         var manifestPath = Path.Combine(outputDirectory, name + ".json");
-        var exporter = $"MFTECmd {Assembly.GetExecutingAssembly().GetName().Version}";
-
-        var manifest = new Json();
-        manifest.Add("profile", Profile);
-        manifest.Add("profileVersion", ProfileVersion);
-        manifest.Add("exporter", exporter);
-        manifest.Add("completed", false);
-        manifest.Add("error", Unfinished);
-        manifest.Add("source", source);
-        manifest.Add("computer", Environment.MachineName);
-        manifest.Add("arrowFile", Path.GetFileName(arrowPath));
-        manifest.Add("compression", compression.ToString());
-        manifest.Add("scanStartedUtc", started.ToString("o", CultureInfo.InvariantCulture));
+        var manifest = NewManifest(source, name, compression, started);
 
         try
         {
@@ -91,10 +81,131 @@ internal static class InventoryExport
             return false;
         }
 
+        var completed = Export(source, compression, manifest, started, clock, new FileSink(partialPath, arrowPath),
+            out var written);
+        try
+        {
+            File.WriteAllText(manifestPath, manifest.ToString(), new UTF8Encoding(false));
+        }
+        catch (Exception e)
+        {
+            // The manifest is what says the Arrow file can be trusted, so a run without one has failed.
+            Log.Error(e, "Could not write the manifest {ManifestPath}. Error: {Message}", manifestPath, e.Message);
+            completed = false;
+        }
+
+        Log.Information("");
+        Log.Information("Inventory {Result}: {Rows:N0} rows in {Seconds:N1} seconds, peak working set {Peak:N0} MB",
+            completed ? "complete" : "FAILED", written, clock.Elapsed.TotalSeconds,
+            Process.GetCurrentProcess().PeakWorkingSet64 / 1048576);
+        Log.Information("\tManifest: {ManifestPath}", manifestPath);
+        return completed;
+    }
+
+    /// <summary>
+    /// --upload: makes the inventory in memory and sends the Arrow file, then the manifest, so that nothing is
+    /// written to disk and a retry resends the same bytes. Ends with one JSON status line on standard output.
+    /// </summary>
+    public static bool Upload(string source, InventoryUploader uploader, MftArrowCompression compression)
+    {
+        var started = DateTimeOffset.UtcNow;
+        var clock = Stopwatch.StartNew();
+        var name = Name(started);
+        var manifest = NewManifest(source, name, compression, started);
+        var sink = new MemorySink();
+
+        var completed = Export(source, compression, manifest, started, clock, sink, out var written);
+        var error = completed ? null : manifest.Get("error") as string;
+        var scanSeconds = clock.Elapsed.TotalSeconds;
+        long sent = 0;
+        if (completed)
+        {
+            // A failed inventory is not sent: the server would refuse a manifest whose Arrow file it does not have.
+            try
+            {
+                var arrow = sink.Bytes;
+                uploader.Put(name + ".arrow", arrow);
+                sent += arrow.Count;
+                var manifestBytes = new UTF8Encoding(false).GetBytes(manifest.ToString());
+                uploader.Put(name + ".json", new ArraySegment<byte>(manifestBytes));
+                sent += manifestBytes.Length;
+            }
+            catch (UploadException e)
+            {
+                Log.Error("Upload failed: {Message}", e.Message);
+                error = e.Message;
+                completed = false;
+            }
+        }
+
+        var self = Process.GetCurrentProcess();
+        Log.Information("");
+        Log.Information("Inventory {Result}: {Rows:N0} rows, {Bytes:N0} bytes sent in {Seconds:N1} seconds, peak working set {Peak:N0} MB",
+            completed ? "uploaded" : "FAILED", written, sent, clock.Elapsed.TotalSeconds,
+            self.PeakWorkingSet64 / 1048576);
+
+        var status = new Json();
+        status.Add("status", completed ? "uploaded" : "failed");
+        status.Add("scan", uploader.ScanId);
+        status.Add("computer", Environment.MachineName);
+        status.Add("rows", written);
+        status.Add("bytesSent", sent);
+        status.Add("scanSeconds", Math.Round(scanSeconds, 1));
+        status.Add("totalSeconds", Math.Round(clock.Elapsed.TotalSeconds, 1));
+        status.Add("peakWorkingSetBytes", self.PeakWorkingSet64);
+        status.Add("error", error);
+        Console.Out.WriteLine(status.ToLine());
+        return completed;
+    }
+
+    /// <summary>The status line for an upload that could not start.</summary>
+    public static void UploadNotStarted(string scanId, string error)
+    {
+        var status = new Json();
+        status.Add("status", "failed");
+        status.Add("scan", scanId);
+        status.Add("computer", Environment.MachineName);
+        status.Add("error", error);
+        Console.Out.WriteLine(status.ToLine());
+    }
+
+    private static string Name(DateTimeOffset started)
+    {
+        return $"{started:yyyyMMddHHmmss}_MFTECmd_$MFT_Inventory";
+    }
+
+    private static string Exporter => $"MFTECmd {Assembly.GetExecutingAssembly().GetName().Version}";
+
+    /// <summary>The manifest as it stands until the run ends, so a run that was killed is not taken as complete.</summary>
+    private static Json NewManifest(string source, string name, MftArrowCompression compression,
+        DateTimeOffset started)
+    {
+        var manifest = new Json();
+        manifest.Add("profile", Profile);
+        manifest.Add("profileVersion", ProfileVersion);
+        manifest.Add("exporter", Exporter);
+        manifest.Add("completed", false);
+        manifest.Add("error", Unfinished);
+        manifest.Add("source", source);
+        manifest.Add("computer", Environment.MachineName);
+        manifest.Add("arrowFile", name + ".arrow");
+        manifest.Add("compression", compression.ToString());
+        manifest.Add("scanStartedUtc", started.ToString("o", CultureInfo.InvariantCulture));
+        return manifest;
+    }
+
+    /// <summary>
+    /// Reads source and writes its inventory to sink, filling in the rest of manifest. Returns whether the
+    /// inventory is complete, which manifest's completed and error also say.
+    /// </summary>
+    private static bool Export(string source, MftArrowCompression compression, Json manifest, DateTimeOffset started,
+        Stopwatch clock, IArrowSink sink, out long written)
+    {
         var mft = new Json();
         var rows = new Json();
         MftScanner scanner = null;
-        long written = 0, streamRows = 0, unknownPath = 0, unknownSize = 0, unknownAllocated = 0, nameless = 0;
+        long streamRows = 0, unknownPath = 0, unknownSize = 0, unknownAllocated = 0, nameless = 0;
+        written = 0;
         try
         {
             using var stream = Open(source, out var live);
@@ -113,13 +224,14 @@ internal static class InventoryExport
             {
                 ["mftecmd.profile"] = Profile,
                 ["mftecmd.profile_version"] = ProfileVersion.ToString(CultureInfo.InvariantCulture),
-                ["mftecmd.exporter"] = exporter,
+                ["mftecmd.exporter"] = Exporter,
                 ["mftecmd.source"] = source,
                 ["mftecmd.scan_started_utc"] = started.ToString("o", CultureInfo.InvariantCulture)
             };
 
-            Log.Information("Writing {ArrowPath} (pass 2 of 2)...", arrowPath);
-            using (var writer = new InventoryArrowWriter(partialPath, metadata, compression))
+            Log.Information("Writing {Target} (pass 2 of 2)...", sink.Name);
+            using (var writer = new InventoryArrowWriter(sink.Open(scanner.InUseCount), sink.LeaveOpen, metadata,
+                       compression))
             {
                 foreach (var record in scanner.GetInUseRecords())
                 {
@@ -136,7 +248,7 @@ internal static class InventoryExport
                 written = writer.Rows;
             }
 
-            File.Move(partialPath, arrowPath);
+            sink.Completed();
             manifest.Set("completed", true);
             manifest.Set("error", null);
         }
@@ -144,7 +256,7 @@ internal static class InventoryExport
         {
             Log.Error(e, "Error writing the inventory. Error: {Message}", e.Message);
             manifest.Set("error", e.Message);
-            TryDelete(partialPath);
+            sink.Failed();
         }
 
         if (scanner != null)
@@ -174,25 +286,84 @@ internal static class InventoryExport
         manifest.Add("peakWorkingSetBytes", self.PeakWorkingSet64);
         manifest.Add("peakPrivateBytes", self.PeakPagedMemorySize64);
         manifest.Add("scanFinishedUtc", DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+        return manifest.Get("completed") is true;
+    }
 
-        var completed = manifest.Get("completed") is true;
-        try
+    /// <summary>Where the Arrow file goes while it is written.</summary>
+    private interface IArrowSink
+    {
+        string Name { get; }
+
+        /// <summary>Whether the writer must leave the stream open when it is done.</summary>
+        bool LeaveOpen { get; }
+
+        Stream Open(long inUseRecords);
+        void Completed();
+        void Failed();
+    }
+
+    /// <summary>A file with a .partial suffix until it is complete; a failed run deletes it.</summary>
+    private sealed class FileSink : IArrowSink
+    {
+        private readonly string _partialPath;
+        private readonly string _path;
+
+        public FileSink(string partialPath, string path)
         {
-            File.WriteAllText(manifestPath, manifest.ToString(), new UTF8Encoding(false));
-        }
-        catch (Exception e)
-        {
-            // The manifest is what says the Arrow file can be trusted, so a run without one has failed.
-            Log.Error(e, "Could not write the manifest {ManifestPath}. Error: {Message}", manifestPath, e.Message);
-            completed = false;
+            _partialPath = partialPath;
+            _path = path;
         }
 
-        Log.Information("");
-        Log.Information("Inventory {Result}: {Rows:N0} rows in {Seconds:N1} seconds, peak working set {Peak:N0} MB",
-            completed ? "complete" : "FAILED", written, clock.Elapsed.TotalSeconds,
-            self.PeakWorkingSet64 / 1048576);
-        Log.Information("\tManifest: {ManifestPath}", manifestPath);
-        return completed;
+        public string Name => _path;
+        public bool LeaveOpen => false;
+
+        public Stream Open(long inUseRecords)
+        {
+            return new FileStream(_partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20);
+        }
+
+        public void Completed()
+        {
+            File.Move(_partialPath, _path);
+        }
+
+        public void Failed()
+        {
+            TryDelete(_partialPath);
+        }
+    }
+
+    /// <summary>A buffer in memory, sized from the first pass so that it rarely has to grow.</summary>
+    private sealed class MemorySink : IArrowSink
+    {
+        /// <summary>
+        /// Measured at about 35 bytes a row compressed with Zstd, and there are about as many rows as in-use
+        /// records. An estimate that is too small costs one copy as the buffer grows.
+        /// </summary>
+        private const int BytesPerRecord = 40;
+
+        private MemoryStream _buffer;
+
+        public string Name => "memory";
+        public bool LeaveOpen => true;
+
+        public ArraySegment<byte> Bytes => new(_buffer.GetBuffer(), 0, (int)_buffer.Length);
+
+        public Stream Open(long inUseRecords)
+        {
+            var capacity = Math.Min(Math.Max(inUseRecords * BytesPerRecord, 1 << 20), int.MaxValue / 2);
+            _buffer = new MemoryStream((int)capacity);
+            return _buffer;
+        }
+
+        public void Completed()
+        {
+        }
+
+        public void Failed()
+        {
+            _buffer = null;
+        }
     }
 
     private static void WriteRecord(InventoryArrowWriter writer, MftScanner scanner, FileRecord record,
@@ -407,20 +578,36 @@ internal static class InventoryExport
         public override string ToString()
         {
             var sb = new StringBuilder();
-            Write(sb, 0);
+            Write(sb, 0, false);
             sb.Append("\r\n");
             return sb.ToString();
         }
 
-        private void Write(StringBuilder sb, int depth)
+        /// <summary>The object on one line, with no line break at the end.</summary>
+        public string ToLine()
+        {
+            var sb = new StringBuilder();
+            Write(sb, 0, true);
+            return sb.ToString();
+        }
+
+        private void Write(StringBuilder sb, int depth, bool line)
         {
             var pad = new string(' ', (depth + 1) * 2);
             sb.Append('{');
             for (var i = 0; i < _values.Count; i++)
             {
-                sb.Append(i == 0 ? "\r\n" : ",\r\n").Append(pad);
+                if (line)
+                {
+                    sb.Append(i == 0 ? "" : ",");
+                }
+                else
+                {
+                    sb.Append(i == 0 ? "\r\n" : ",\r\n").Append(pad);
+                }
+
                 Text(sb, _values[i].Key);
-                sb.Append(": ");
+                sb.Append(line ? ":" : ": ");
                 var value = _values[i].Value;
                 switch (value)
                 {
@@ -434,7 +621,7 @@ internal static class InventoryExport
                         Text(sb, s);
                         break;
                     case Json j:
-                        j.Write(sb, depth + 1);
+                        j.Write(sb, depth + 1, line);
                         break;
                     case IFormattable f:
                         sb.Append(f.ToString(null, CultureInfo.InvariantCulture));
@@ -445,7 +632,12 @@ internal static class InventoryExport
                 }
             }
 
-            sb.Append("\r\n").Append(new string(' ', depth * 2)).Append('}');
+            if (!line)
+            {
+                sb.Append("\r\n").Append(new string(' ', depth * 2));
+            }
+
+            sb.Append('}');
         }
 
         private static void Text(StringBuilder sb, string s)

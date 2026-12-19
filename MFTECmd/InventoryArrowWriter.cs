@@ -45,6 +45,7 @@ public sealed class InventoryArrowWriter : IDisposable
 
     private static readonly TimestampType Timestamp = new(TimeUnit.Microsecond, "UTC");
 
+    private readonly bool _leaveOpen;
     private readonly Schema _schema;
     private readonly Stream _stream;
     private readonly ArrowFileWriter _writer;
@@ -73,9 +74,18 @@ public sealed class InventoryArrowWriter : IDisposable
 
     public InventoryArrowWriter(string path, IReadOnlyDictionary<string, string> metadata,
         MftArrowCompression compression)
+        : this(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20), false, metadata,
+            compression)
+    {
+    }
+
+    /// <summary>Writes to a stream; with leaveOpen, disposing the writer leaves the stream open.</summary>
+    public InventoryArrowWriter(Stream stream, bool leaveOpen, IReadOnlyDictionary<string, string> metadata,
+        MftArrowCompression compression)
     {
         _schema = CreateSchema(metadata);
-        _stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20);
+        _stream = stream;
+        _leaveOpen = leaveOpen;
 
         var options = new IpcOptions();
         if (compression != MftArrowCompression.None)
@@ -192,7 +202,10 @@ public sealed class InventoryArrowWriter : IDisposable
 
         _disposed = true;
         _writer.Dispose();
-        _stream.Dispose();
+        if (!_leaveOpen)
+        {
+            _stream.Dispose();
+        }
     }
 
     private void Flush()
