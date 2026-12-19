@@ -228,7 +228,13 @@ complete.
 |---|---|
 | 200, 201 | Received. 200 means the service already had this file with the same checksum, so a retry is safe |
 | 408, 429, 507, 5xx other than 501 and 505, no connection | Tries again, after `Retry-After` or 10 seconds doubling to 5 minutes, up to `--upload-attempts` times (6). Each attempt has two minutes plus the time to send at 32 KB/s |
+| 3xx | Stops. Redirects are not followed, so the token goes only to the address given |
+| A certificate the system does not trust, or no TLS version in common | Stops at once, since trying again cannot help |
 | Anything else | Stops: the file was refused |
+
+If the Arrow file is received but the manifest is not, the service holds that scan's inventory without its
+manifest, and the error says so. Run again with a new `--scan-id`: a new run makes new file names, which a service
+may refuse as a second inventory under the old scan.
 
 The last line on standard output is one JSON object, for a job that keeps only a short status:
 
@@ -236,8 +242,9 @@ The last line on standard output is one JSON object, for a job that keeps only a
 {"status":"uploaded","scan":"0f8fad5bd9cb469fa16570867728950e","computer":"PC01","rows":483,"bytesSent":23569,"scanSeconds":0.4,"totalSeconds":1.3,"peakWorkingSetBytes":63762432,"error":null}
 ```
 
-`status` is `uploaded` or `failed`, and `error` says why. When the options are wrong or `-f` is not found, the
-line has only `status`, `scan`, `computer` and `error`. The exit code is 1 on failure.
+`status` is `uploaded` or `failed`, and `error` says why. When the run stops before scanning (wrong options, `-f`
+not found) the line has only `status`, `scan`, `computer` and `error`. Every run with `--upload` ends with this line,
+even after an unexpected error, and the exit code is 1 on failure.
 
 Not yet tested: sending through a proxy, and TLS on the .NET Framework 4.6.2 build when run as SYSTEM. MFTECmd uses
 the system's proxy settings (on .NET 6 and 9, `HTTPS_PROXY` too), and turns on TLS 1.2 on .NET Framework.

@@ -3,6 +3,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -52,8 +53,12 @@ internal sealed class InventoryUploader : IDisposable
         // .NET Framework 4.6.2 does not offer TLS 1.2 unless the system is configured to.
         ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
 #endif
-        // Each request has its own time limit, sized to its body.
-        _client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        // Redirects are not followed, so the token goes only to the address given. Each request has its own
+        // time limit, sized to its body. The system's proxy settings apply.
+        _client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
         _client.DefaultRequestHeaders.UserAgent.ParseAdd(
             $"MFTECmd/{typeof(InventoryUploader).Assembly.GetName().Version}");
     }
@@ -159,6 +164,12 @@ internal sealed class InventoryUploader : IDisposable
                     return;
                 }
 
+                if (status is >= 300 and < 400)
+                {
+                    throw new UploadException(
+                        $"{name} was refused ({status}): the server redirects to another address. Give --upload the final address");
+                }
+
                 if (!Retryable(status))
                 {
                     throw new UploadException($"{name} was refused ({status}): {detail}");
@@ -174,6 +185,12 @@ internal sealed class InventoryUploader : IDisposable
             catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException or
                                           WebException)
             {
+                if (TlsFailure(e))
+                {
+                    // A certificate the system does not trust, or no TLS version in common: trying again cannot help.
+                    throw new UploadException($"{name} was not sent: the secure connection failed: {Reason(e)}");
+                }
+
                 last = e is OperationCanceledException ? $"no answer within {limit.TotalMinutes:N0} minutes" : Reason(e);
             }
 
@@ -218,13 +235,37 @@ internal sealed class InventoryUploader : IDisposable
         return null;
     }
 
+    private static bool TlsFailure(Exception e)
+    {
+        for (var x = e; x != null; x = x.InnerException)
+        {
+            // .NET 6 and 9 give an AuthenticationException; .NET Framework a WebException with one of these statuses.
+            if (x is AuthenticationException ||
+                x is WebException { Status: WebExceptionStatus.TrustFailure or WebExceptionStatus.SecureChannelFailure })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>The start of the server's answer, enough to say why, on one line.</summary>
     private static string Detail(HttpResponseMessage response)
     {
         try
         {
             var text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-            text = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            var chars = text.ToCharArray();
+            for (var i = 0; i < chars.Length; i++)
+            {
+                if (char.IsControl(chars[i]))
+                {
+                    chars[i] = ' ';
+                }
+            }
+
+            text = new string(chars).Trim();
             return text.Length > 300 ? text.Substring(0, 300) + "..." : text;
         }
         catch (Exception)

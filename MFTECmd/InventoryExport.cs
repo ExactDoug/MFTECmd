@@ -118,6 +118,7 @@ internal static class InventoryExport
         var error = completed ? null : manifest.Get("error") as string;
         var scanSeconds = clock.Elapsed.TotalSeconds;
         long sent = 0;
+        var arrowReceived = false;
         if (completed)
         {
             // A failed inventory is not sent: the server would refuse a manifest whose Arrow file it does not have.
@@ -126,14 +127,22 @@ internal static class InventoryExport
                 var arrow = sink.Bytes;
                 uploader.Put(name + ".arrow", arrow);
                 sent += arrow.Count;
+                arrowReceived = true;
                 var manifestBytes = new UTF8Encoding(false).GetBytes(manifest.ToString());
                 uploader.Put(name + ".json", new ArraySegment<byte>(manifestBytes));
                 sent += manifestBytes.Length;
             }
             catch (UploadException e)
             {
-                Log.Error("Upload failed: {Message}", e.Message);
                 error = e.Message;
+                if (arrowReceived)
+                {
+                    // The service now holds this scan's inventory without its manifest, and a new run makes new
+                    // file names, which it would refuse as a second inventory.
+                    error += ". The Arrow file was received, so run again with a new --scan-id";
+                }
+
+                Log.Error("Upload failed: {Message}", error);
                 completed = false;
             }
         }
@@ -154,9 +163,12 @@ internal static class InventoryExport
         status.Add("totalSeconds", Math.Round(clock.Elapsed.TotalSeconds, 1));
         status.Add("peakWorkingSetBytes", self.PeakWorkingSet64);
         status.Add("error", error);
-        Console.Out.WriteLine(status.ToLine());
+        WriteStatus(status);
         return completed;
     }
+
+    /// <summary>Whether this run has printed its upload status line.</summary>
+    public static bool StatusWritten { get; private set; }
 
     /// <summary>The status line for an upload that could not start.</summary>
     public static void UploadNotStarted(string scanId, string error)
@@ -166,7 +178,13 @@ internal static class InventoryExport
         status.Add("scan", scanId);
         status.Add("computer", Environment.MachineName);
         status.Add("error", error);
+        WriteStatus(status);
+    }
+
+    private static void WriteStatus(Json status)
+    {
         Console.Out.WriteLine(status.ToLine());
+        StatusWritten = true;
     }
 
     private static string Name(DateTimeOffset started)

@@ -269,6 +269,47 @@ public class Program
     
     private static void DoWork(string f, string m, string json, string jsonf, string csv, string csvf, string body, string bodyf, string bdl, bool blf, string dd, string @do, string de, bool dr, bool fls, string ds, string dt, bool sn, bool fl, bool flo, bool at, bool rs, bool vss, bool dedupe, bool debug, bool trace, string arrow, string arrowc, bool inv, string upload, string scanId, int uploadAttempts)
     {
+        if (upload.IsNullOrEmpty())
+        {
+            Work(f, m, json, jsonf, csv, csvf, body, bodyf, bdl, blf, dd, @do, de, dr, fls, ds, dt, sn, fl, flo, at, rs, vss, dedupe, debug, trace, arrow, arrowc, inv, upload, scanId, uploadAttempts);
+            return;
+        }
+
+        // A job that keeps only the last line must always find the status there, and a non-zero exit code on failure.
+        // Some checks end the process with Environment.Exit, which skips everything below.
+        const string stopped = "MFTECmd stopped before the upload; the messages above say why";
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            if (InventoryExport.StatusWritten == false)
+            {
+                InventoryExport.UploadNotStarted(null, stopped);
+            }
+        };
+
+        string error = null;
+        try
+        {
+            Work(f, m, json, jsonf, csv, csvf, body, bodyf, bdl, blf, dd, @do, de, dr, fls, ds, dt, sn, fl, flo, at, rs, vss, dedupe, debug, trace, arrow, arrowc, inv, upload, scanId, uploadAttempts);
+        }
+        catch (Exception e)
+        {
+            Log.Error(e, "Unexpected error: {Message}", e.Message);
+            error = $"Unexpected error: {e.GetType().Name}: {e.Message}";
+        }
+
+        if (InventoryExport.StatusWritten == false)
+        {
+            InventoryExport.UploadNotStarted(null, error ?? stopped);
+            Environment.ExitCode = 1;
+        }
+        else if (error != null)
+        {
+            Environment.ExitCode = 1;
+        }
+    }
+
+    private static void Work(string f, string m, string json, string jsonf, string csv, string csvf, string body, string bodyf, string bdl, bool blf, string dd, string @do, string de, bool dr, bool fls, string ds, string dt, bool sn, bool fl, bool flo, bool at, bool rs, bool vss, bool dedupe, bool debug, bool trace, string arrow, string arrowc, bool inv, string upload, string scanId, int uploadAttempts)
+    {
         var levelSwitch = new LoggingLevelSwitch();
 
         _activeDateTimeFormat = dt;
@@ -354,6 +395,7 @@ public class Program
         {
             Log.Error("--vss is present, but administrator rights not found. Exiting");
             Console.WriteLine();
+            UploadNotStarted("--vss is present, but administrator rights not found");
             return;
         }
 
@@ -362,6 +404,7 @@ public class Program
         {
             Log.Error("--arrowc must be one of: zstd, lz4, none. Got {Arrowc}. Exiting", arrowc);
             Console.WriteLine();
+            UploadNotStarted("--arrowc must be one of: zstd, lz4, none");
             return;
         }
 
@@ -407,6 +450,7 @@ public class Program
             {
                 Log.Error("--inv writes only the inventory. Remove --csv, --json, --body, --dd, --de, -m, --fl, --flo, --dr, --rs, --vss, --sn and --at. Exiting");
                 Console.WriteLine();
+                UploadNotStarted("--inv cannot be combined with other outputs");
                 Environment.ExitCode = 1;
                 return;
             }
