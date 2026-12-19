@@ -57,6 +57,7 @@ public class Program
                                             @"   MFTECmd.exe -f ""C:\Temp\SomeMFT"" --csv ""c:\temp\out"" --dr --fl" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""C:\Temp\SomeMFT"" --csv ""c:\temp\out"" --flo" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""C:\$MFT"" --arrow ""c:\temp\out"" --inv" + "\r\n\t " +
+                                            @"   MFTECmd.exe -f ""C:\$MFT"" --inv --upload ""https://upload.example/api/v1"" (token in " + InventoryUploader.TokenVariable + ")" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""c:\temp\SomeJ"" --csv ""c:\temp\out""" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""c:\temp\SomeJ"" -m ""C:\Temp\SomeMFT"" --csv ""c:\temp\out""" + "\r\n\t " +
                                             @"   MFTECmd.exe -f ""c:\temp\SomeBoot""" + "\r\n\t " +
@@ -73,6 +74,9 @@ public class Program
     private static List<JEntryOut> _jOutRecords;
 
     private static RootCommand _rootCommand;
+
+    /// <summary>The scan an --upload run reports in its status line, once it is known.</summary>
+    private static string _uploadScan;
 
     private static async Task Main(string[] args)
     {
@@ -207,7 +211,22 @@ public class Program
                 "--inv",
                 () => false,
                 "Write the compact inventory of in-use files to --arrow, with a JSON manifest beside it: one row per name and stream, " +
-                "with allocated sizes, attributes and reparse tags. Reads the $MFT twice so memory stays low. Cannot be combined with other outputs")
+                "with allocated sizes, attributes and reparse tags. Reads the $MFT twice so memory stays low. Cannot be combined with other outputs"),
+
+            new Option<string>(
+                "--upload",
+                "With --inv, send the inventory to this upload address (https://) instead of writing it to --arrow. " +
+                "Nothing is written to disk. The token is read from the " + InventoryUploader.TokenVariable +
+                " environment variable. Prints one JSON status line last"),
+
+            new Option<string>(
+                "--scan-id",
+                "With --upload, the scan to send the files under: a GUID. A new one is made if omitted"),
+
+            new Option<int>(
+                "--upload-attempts",
+                () => InventoryUploader.DefaultAttempts,
+                "With --upload, how many times to try each file when the server is busy or cannot be reached")
         };
 
         _rootCommand.Description = Header + "\r\n\r\n" + Footer;
@@ -251,7 +270,49 @@ public class Program
         }
     }
     
-    private static void DoWork(string f, string m, string json, string jsonf, string csv, string csvf, string body, string bodyf, string bdl, bool blf, string dd, string @do, string de, bool dr, bool fls, string ds, string dt, bool sn, bool fl, bool flo, bool at, bool rs, bool vss, bool dedupe, bool debug, bool trace, string arrow, string arrowc, bool inv)
+    private static void DoWork(string f, string m, string json, string jsonf, string csv, string csvf, string body, string bodyf, string bdl, bool blf, string dd, string @do, string de, bool dr, bool fls, string ds, string dt, bool sn, bool fl, bool flo, bool at, bool rs, bool vss, bool dedupe, bool debug, bool trace, string arrow, string arrowc, bool inv, string upload, string scanId, int uploadAttempts)
+    {
+        if (upload.IsNullOrEmpty())
+        {
+            Work(f, m, json, jsonf, csv, csvf, body, bodyf, bdl, blf, dd, @do, de, dr, fls, ds, dt, sn, fl, flo, at, rs, vss, dedupe, debug, trace, arrow, arrowc, inv, upload, scanId, uploadAttempts);
+            return;
+        }
+
+        // A job that keeps only the last line must always find the status there, and a non-zero exit code on failure.
+        // Some checks end the process with Environment.Exit, which skips everything below.
+        _uploadScan = Guid.TryParse(scanId, out var given) ? given.ToString("N") : null;
+        const string stopped = "MFTECmd stopped before the upload; the messages above say why";
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            if (InventoryExport.StatusWritten == false)
+            {
+                InventoryExport.UploadNotStarted(_uploadScan, stopped);
+            }
+        };
+
+        string error = null;
+        try
+        {
+            Work(f, m, json, jsonf, csv, csvf, body, bodyf, bdl, blf, dd, @do, de, dr, fls, ds, dt, sn, fl, flo, at, rs, vss, dedupe, debug, trace, arrow, arrowc, inv, upload, scanId, uploadAttempts);
+        }
+        catch (Exception e)
+        {
+            Log.Error(e, "Unexpected error: {Message}", e.Message);
+            error = $"Unexpected error: {e.GetType().Name}: {e.Message}";
+        }
+
+        if (InventoryExport.StatusWritten == false)
+        {
+            InventoryExport.UploadNotStarted(_uploadScan, error ?? stopped);
+            Environment.ExitCode = 1;
+        }
+        else if (error != null)
+        {
+            Environment.ExitCode = 1;
+        }
+    }
+
+    private static void Work(string f, string m, string json, string jsonf, string csv, string csvf, string body, string bodyf, string bdl, bool blf, string dd, string @do, string de, bool dr, bool fls, string ds, string dt, bool sn, bool fl, bool flo, bool at, bool rs, bool vss, bool dedupe, bool debug, bool trace, string arrow, string arrowc, bool inv, string upload, string scanId, int uploadAttempts)
     {
         var levelSwitch = new LoggingLevelSwitch();
 
@@ -280,7 +341,17 @@ public class Program
             .MinimumLevel.ControlledBy(levelSwitch);
       
         Log.Logger = conf.CreateLogger();
-        
+
+        // An upload that cannot start still ends with a status line, and exit code 1.
+        void UploadNotStarted(string problem)
+        {
+            if (upload.IsNullOrEmpty() == false)
+            {
+                InventoryExport.UploadNotStarted(_uploadScan, problem);
+                Environment.ExitCode = 1;
+            }
+        }
+
         if (f.IsNullOrEmpty())
         {
             var helpBld = new HelpBuilder(LocalizationResources.Instance, Console.WindowWidth);
@@ -289,6 +360,7 @@ public class Program
             helpBld.Write(hc);
 
             Log.Warning("-f is required. Exiting\r\n");
+            UploadNotStarted("-f is required");
             return;
         }
 
@@ -306,6 +378,7 @@ public class Program
             {
                 //the path is off the root of the drive, so it works for things like $Boot, $MFT, etc
                 Log.Warning("File {F} not found. Exiting",f);
+                UploadNotStarted("The -f file was not found");
                 return;
             }
         }
@@ -326,6 +399,7 @@ public class Program
         {
             Log.Error("--vss is present, but administrator rights not found. Exiting");
             Console.WriteLine();
+            UploadNotStarted("--vss is present, but administrator rights not found");
             return;
         }
 
@@ -334,14 +408,42 @@ public class Program
         {
             Log.Error("--arrowc must be one of: zstd, lz4, none. Got {Arrowc}. Exiting", arrowc);
             Console.WriteLine();
+            UploadNotStarted("--arrowc must be one of: zstd, lz4, none");
             return;
+        }
+
+        InventoryUploader uploader = null;
+        if (upload.IsNullOrEmpty() == false || scanId.IsNullOrEmpty() == false)
+        {
+            string problem = null;
+            if (inv == false || upload.IsNullOrEmpty())
+            {
+                problem = "--upload and --scan-id send an inventory, so they need --inv, and --scan-id needs --upload";
+            }
+            else if (arrow.IsNullOrEmpty() == false)
+            {
+                problem = "--upload sends the inventory instead of writing it. Remove --arrow";
+            }
+            else
+            {
+                uploader = InventoryUploader.Create(upload, scanId, uploadAttempts, out problem);
+                _uploadScan = uploader?.ScanId ?? _uploadScan;
+            }
+
+            if (problem != null)
+            {
+                Log.Error("{Problem}. Exiting", problem);
+                InventoryExport.UploadNotStarted(_uploadScan, problem);
+                Environment.ExitCode = 1;
+                return;
+            }
         }
 
         if (inv)
         {
-            if (arrow.IsNullOrEmpty())
+            if (arrow.IsNullOrEmpty() && uploader == null)
             {
-                Log.Error("--inv requires --arrow to specify an output directory. Exiting");
+                Log.Error("--inv requires --arrow to specify an output directory, or --upload. Exiting");
                 Console.WriteLine();
                 Environment.ExitCode = 1;
                 return;
@@ -353,6 +455,7 @@ public class Program
             {
                 Log.Error("--inv writes only the inventory. Remove --csv, --json, --body, --dd, --de, -m, --fl, --flo, --dr, --rs, --vss, --sn and --at. Exiting");
                 Console.WriteLine();
+                UploadNotStarted("--inv cannot be combined with other outputs");
                 Environment.ExitCode = 1;
                 return;
             }
@@ -394,6 +497,11 @@ public class Program
         {
             Log.Error("--inv needs an $MFT, but {F} is {Ft}. Exiting", f, ft);
             Console.WriteLine();
+            if (uploader != null)
+            {
+                InventoryExport.UploadNotStarted(uploader.ScanId, $"--inv needs an $MFT, but the file is {ft}");
+            }
+
             Environment.ExitCode = 1;
             return;
         }
@@ -449,7 +557,12 @@ public class Program
             case FileType.Mft:
                 if (inv)
                 {
-                    if (InventoryExport.Run(f, arrow, ParseArrowCompression(arrowc).Value) == false)
+                    var compression = ParseArrowCompression(arrowc).Value;
+                    var ok = uploader != null
+                        ? InventoryExport.Upload(f, uploader, compression)
+                        : InventoryExport.Run(f, arrow, compression);
+                    uploader?.Dispose();
+                    if (ok == false)
                     {
                         Environment.ExitCode = 1;
                     }

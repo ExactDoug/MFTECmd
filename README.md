@@ -195,6 +195,62 @@ The exit code is 1 if the inventory fails.
 record was readable. Check `badRecords`, `unreadableRecords`, `incompleteRecords`, `unresolvedFolders` and the
 `unknown...` row counts before relying on a total. A record that could not be read has no rows.
 
+#### Uploading (--upload)
+
+```
+set MFTECMD_UPLOAD_TOKEN=<token>
+MFTECmd.exe -f "C:\$MFT" --inv --upload "https://upload.example/api/v1" --scan-id 0f8fad5b-d9cb-469f-a165-70867728950e
+```
+
+`--upload` makes the same two files in memory and sends them to an upload service instead of writing them, so
+nothing about the volume is left on its disk. It replaces `--arrow`.
+
+- **Token.** Read from the `MFTECMD_UPLOAD_TOKEN` environment variable, never from the command line, which other
+  users and job logs can see.
+- **Address.** `https://` only. `http://` is accepted only to this machine, for testing. No query, fragment or user
+  name.
+- **Scan ID.** `--scan-id`, a GUID. A new one is made if it is left out. Use a new one for every run: a service
+  may refuse a second inventory under one scan. Other files from the same run can be sent under the same scan.
+- **Memory.** The Arrow file stays in memory until it is sent, so a retry sends the same bytes. It is about 35
+  bytes a row compressed with Zstd: about 105 MB for 3 million rows, on top of the scan's own peak. An inventory
+  over 2 GB, about 60 million rows, cannot be uploaded; the run fails with an error status.
+- **A failed inventory is not sent.**
+
+Each file is sent with `PUT {upload}/scans/{scan}/{name}`, where `{scan}` is the scan ID as 32 hex digits and
+`{name}` the file's name. The request carries:
+
+- `Authorization: Bearer <token>`;
+- `Content-Length` and `X-Content-SHA256`, the body's SHA-256 in hex;
+- `Expect: 100-continue`, so a refusal arrives before a large body is sent.
+
+The Arrow file goes first, then the manifest, so a service can treat the manifest as the sign that the scan is
+complete.
+
+| Answer | What MFTECmd does |
+|---|---|
+| 200, 201 | Received. 200 means the service already had this file with the same checksum, so a retry is safe |
+| 408, 429, 507, 5xx other than 501 and 505, no connection | Tries again, after `Retry-After` or 10 seconds doubling to 5 minutes, up to `--upload-attempts` times (6). Each attempt has two minutes plus the time to send at 32 KB/s |
+| 3xx | Stops. Redirects are not followed, so the token goes only to the address given |
+| A certificate the system does not trust, or no TLS version in common | Stops at once, since trying again cannot help |
+| Anything else | Stops: the file was refused |
+
+If the Arrow file is received but the manifest is not, the service holds that scan's inventory without its
+manifest, and the error says so. Run again with a new `--scan-id`: a new run makes new file names, which a service
+may refuse as a second inventory under the old scan.
+
+The last line on standard output is one JSON object, for a job that keeps only a short status:
+
+```
+{"status":"uploaded","scan":"0f8fad5bd9cb469fa16570867728950e","computer":"PC01","rows":483,"bytesSent":23569,"scanSeconds":0.4,"totalSeconds":1.3,"peakWorkingSetBytes":63762432,"error":null}
+```
+
+`status` is `uploaded` or `failed`, and `error` says why. When the run stops before scanning (wrong options, `-f`
+not found) the line has only `status`, `scan`, `computer` and `error`. Every run with `--upload` ends with this line,
+even after an unexpected error, and the exit code is 1 on failure.
+
+Not yet tested: sending through a proxy, and TLS on the .NET Framework 4.6.2 build when run as SYSTEM. MFTECmd uses
+the system's proxy settings (on .NET 6 and 9, `HTTPS_PROXY` too), and turns on TLS 1.2 on .NET Framework.
+
 #### Rows and columns (profile version 1)
 
 Each row is one name of one in-use file or folder, or one named stream under that name. DOS 8.3 names are left
