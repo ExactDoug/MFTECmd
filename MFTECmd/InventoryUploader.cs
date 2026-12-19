@@ -84,10 +84,10 @@ internal sealed class InventoryUploader : IDisposable
     {
         if (!Uri.TryCreate(url?.TrimEnd('/') + "/", UriKind.Absolute, out var baseUri) ||
             !(baseUri.Scheme == Uri.UriSchemeHttps || baseUri.Scheme == Uri.UriSchemeHttp && baseUri.IsLoopback) ||
-            baseUri.Query.Length > 0 || baseUri.UserInfo.Length > 0)
+            baseUri.Query.Length > 0 || baseUri.Fragment.Length > 0 || baseUri.UserInfo.Length > 0)
         {
             // Plain http would expose the token, so it is only for testing on this machine.
-            problem = "--upload must be an https:// address (http:// only to this machine), with no query or user name";
+            problem = "--upload must be an https:// address (http:// only to this machine), with no query, fragment or user name";
             return null;
         }
 
@@ -155,9 +155,11 @@ internal sealed class InventoryUploader : IDisposable
                 request.Headers.Add("X-Content-SHA256", sha);
                 request.Headers.ExpectContinue = true;
                 using var timeout = new CancellationTokenSource(limit);
-                using var response = _client.SendAsync(request, timeout.Token).GetAwaiter().GetResult();
+                // Only the headers are waited for: the body is read only to explain a refusal, and only its start.
+                using var response = _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    .GetAwaiter().GetResult();
+                using var abort = timeout.Token.Register(response.Dispose);
                 var status = (int)response.StatusCode;
-                var detail = Detail(response);
                 if (status is 200 or 201)
                 {
                     Log.Information("\t{Name}: {Answer}", name, status == 200 ? "already received" : "received");
@@ -170,6 +172,7 @@ internal sealed class InventoryUploader : IDisposable
                         $"{name} was refused ({status}): the server redirects to another address. Give --upload the final address");
                 }
 
+                var detail = Detail(response);
                 if (!Retryable(status))
                 {
                     throw new UploadException($"{name} was refused ({status}): {detail}");
@@ -250,13 +253,22 @@ internal sealed class InventoryUploader : IDisposable
         return false;
     }
 
-    /// <summary>The start of the server's answer, enough to say why, on one line.</summary>
+    /// <summary>The start of the server's answer, enough to say why, on one line. At most 4 KB is read, so a
+    /// broken server cannot make MFTECmd hold a large answer.</summary>
     private static string Detail(HttpResponseMessage response)
     {
         try
         {
-            var text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-            var chars = text.ToCharArray();
+            using var stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult();
+            var buffer = new byte[4096];
+            var length = 0;
+            int read;
+            while (length < buffer.Length && (read = stream.Read(buffer, length, buffer.Length - length)) > 0)
+            {
+                length += read;
+            }
+
+            var chars = Encoding.UTF8.GetString(buffer, 0, length).ToCharArray();
             for (var i = 0; i < chars.Length; i++)
             {
                 if (char.IsControl(chars[i]))
@@ -265,7 +277,7 @@ internal sealed class InventoryUploader : IDisposable
                 }
             }
 
-            text = new string(chars).Trim();
+            var text = new string(chars).Trim();
             return text.Length > 300 ? text.Substring(0, 300) + "..." : text;
         }
         catch (Exception)

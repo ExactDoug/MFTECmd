@@ -75,6 +75,9 @@ public class Program
 
     private static RootCommand _rootCommand;
 
+    /// <summary>The scan an --upload run reports in its status line, once it is known.</summary>
+    private static string _uploadScan;
+
     private static async Task Main(string[] args)
     {
         _rootCommand = new RootCommand
@@ -277,12 +280,13 @@ public class Program
 
         // A job that keeps only the last line must always find the status there, and a non-zero exit code on failure.
         // Some checks end the process with Environment.Exit, which skips everything below.
+        _uploadScan = Guid.TryParse(scanId, out var given) ? given.ToString("N") : null;
         const string stopped = "MFTECmd stopped before the upload; the messages above say why";
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
             if (InventoryExport.StatusWritten == false)
             {
-                InventoryExport.UploadNotStarted(null, stopped);
+                InventoryExport.UploadNotStarted(_uploadScan, stopped);
             }
         };
 
@@ -299,7 +303,7 @@ public class Program
 
         if (InventoryExport.StatusWritten == false)
         {
-            InventoryExport.UploadNotStarted(null, error ?? stopped);
+            InventoryExport.UploadNotStarted(_uploadScan, error ?? stopped);
             Environment.ExitCode = 1;
         }
         else if (error != null)
@@ -343,7 +347,7 @@ public class Program
         {
             if (upload.IsNullOrEmpty() == false)
             {
-                InventoryExport.UploadNotStarted(null, problem);
+                InventoryExport.UploadNotStarted(_uploadScan, problem);
                 Environment.ExitCode = 1;
             }
         }
@@ -423,12 +427,13 @@ public class Program
             else
             {
                 uploader = InventoryUploader.Create(upload, scanId, uploadAttempts, out problem);
+                _uploadScan = uploader?.ScanId ?? _uploadScan;
             }
 
             if (problem != null)
             {
                 Log.Error("{Problem}. Exiting", problem);
-                InventoryExport.UploadNotStarted(null, problem);
+                InventoryExport.UploadNotStarted(_uploadScan, problem);
                 Environment.ExitCode = 1;
                 return;
             }

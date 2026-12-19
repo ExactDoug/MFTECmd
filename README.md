@@ -207,11 +207,13 @@ nothing about the volume is left on its disk. It replaces `--arrow`.
 
 - **Token.** Read from the `MFTECMD_UPLOAD_TOKEN` environment variable, never from the command line, which other
   users and job logs can see.
-- **Address.** `https://` only. `http://` is accepted only to this machine, for testing.
+- **Address.** `https://` only. `http://` is accepted only to this machine, for testing. No query, fragment or user
+  name.
 - **Scan ID.** `--scan-id`, a GUID. A new one is made if it is left out. Use a new one for every run: a service
   may refuse a second inventory under one scan. Other files from the same run can be sent under the same scan.
 - **Memory.** The Arrow file stays in memory until it is sent, so a retry sends the same bytes. It is about 35
-  bytes a row compressed with Zstd: about 105 MB for 3 million rows, on top of the scan's own peak.
+  bytes a row compressed with Zstd: about 105 MB for 3 million rows, on top of the scan's own peak. An inventory
+  over 2 GB, about 60 million rows, cannot be uploaded; the run fails with an error status.
 - **A failed inventory is not sent.**
 
 Each file is sent with `PUT {upload}/scans/{scan}/{name}`, where `{scan}` is the scan ID as 32 hex digits and
